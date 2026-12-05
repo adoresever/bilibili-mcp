@@ -19,6 +19,7 @@ from mcp.server.fastmcp import FastMCP
 from bilibili_api import video, search, comment, Credential, dynamic, opus
 from bilibili_api import hot, rank, user, session, favorite_list
 from bilibili_api.utils.network import Api
+from bilibili_api.exceptions import ResponseCodeException
 from bilibili_api.video_uploader import (
     VideoUploader, VideoUploaderPage, VideoMeta, Lines,
 )
@@ -2282,6 +2283,196 @@ async def bili_liked_videos(uid: int = 0) -> str:
         "items": items,
     }, ensure_ascii=False)
 
+
+# ========== 个人数据工具（第三批）==========
+# 5 个个人数据工具。接口都是当前有效的；对没有相应数据的账号，
+# 接口会返回空或结构化错误码（例如没有置顶视频、未开通充电、没有预约、
+# 没开过直播间、粉丝排行榜为空），工具把这些当作正常结果返回
+# （available=false + code/message），而不是让它变成报错。
+# 全部只读。
+
+
+@mcp.tool()
+async def bili_top_videos(uid: int = 0) -> str:
+    """
+    获取用户的置顶视频
+
+    接口 x/space/top/arc（当前有效）。如果用户没有置顶过视频，接口返回
+    结构化错误 53016“没有置顶视频”，工具会正常返回这个状态（available=false），
+    不是工具坏了。
+
+    Args:
+        uid: 用户UID，0表示自己，默认0
+
+    Returns:
+        置顶视频列表；没有置顶视频时返回 available=false 和错误码 53016
+    """
+    cred = get_cred()
+    if uid == 0:
+        uid = _get_self_uid()
+    u = user.User(uid=uid, credential=cred)
+    try:
+        result = await u.get_top_videos()
+    except ResponseCodeException as e:
+        return json.dumps({
+            "available": False,
+            "code": e.code,
+            "message": e.msg,
+            "videos": [],
+        }, ensure_ascii=False)
+    if isinstance(result, dict):
+        videos = result.get("list", []) or []
+    elif isinstance(result, list):
+        videos = result
+    else:
+        videos = []
+    return json.dumps({
+        "available": True,
+        "count": len(videos),
+        "videos": videos,
+    }, ensure_ascii=False)
+
+
+@mcp.tool()
+async def bili_elec_monthly(uid: int = 0) -> str:
+    """
+    获取用户的充电月度数据（充电公示信息）
+
+    接口 x/ugcpay-rank/elec/month/up（当前有效）。如果 UP 主未开通充电，
+    接口返回结构化错误 88214“up主未开通充电”，工具会正常返回这个状态
+    （available=false），不是工具坏了。
+
+    Args:
+        uid: 用户UID，0表示自己，默认0
+
+    Returns:
+        充电月度数据；未开通充电时返回 available=false 和错误码 88214
+    """
+    cred = get_cred()
+    if uid == 0:
+        uid = _get_self_uid()
+    u = user.User(uid=uid, credential=cred)
+    try:
+        result = await u.get_elec_user_monthly()
+    except ResponseCodeException as e:
+        return json.dumps({
+            "available": False,
+            "code": e.code,
+            "message": e.msg,
+        }, ensure_ascii=False)
+    if not isinstance(result, dict):
+        result = {"data": result}
+    result = dict(result)
+    result["available"] = True
+    return json.dumps(result, ensure_ascii=False)
+
+
+@mcp.tool()
+async def bili_top_followers(uid: int = 0, since: int = 0) -> str:
+    """
+    获取用户的粉丝排行榜（热门粉丝）
+
+    接口 member.bilibili.com/x/web/data/fan（当前有效）。返回粉丝汇总数据
+    和各排行榜（动态活跃、视频活跃、播放量、勋章）。粉丝少或没有粉丝活跃
+    数据时，各排行榜为 null，这是正常的。
+
+    Args:
+        uid: 用户UID，0表示自己，默认0
+        since: 开始时间（毫秒时间戳），0表示不限制，默认0
+
+    Returns:
+        粉丝汇总（summary，含粉丝总数 total）和各排行榜（rank_list、rank_medal）
+    """
+    cred = get_cred()
+    if uid == 0:
+        uid = _get_self_uid()
+    u = user.User(uid=uid, credential=cred)
+    try:
+        result = await u.top_followers(since=since if since else None)
+    except ResponseCodeException as e:
+        return json.dumps({
+            "available": False,
+            "code": e.code,
+            "message": e.msg,
+        }, ensure_ascii=False)
+    if not isinstance(result, dict):
+        result = {"data": result}
+    result = dict(result)
+    result["available"] = True
+    return json.dumps(result, ensure_ascii=False)
+
+
+@mcp.tool()
+async def bili_space_reservation(uid: int = 0) -> str:
+    """
+    获取用户的空间预约
+
+    接口 x/space/reservation（当前有效）。没有预约时接口返回 null，
+    工具会正常返回这个状态（has_reservation=false），不是工具坏了。
+
+    Args:
+        uid: 用户UID，0表示自己，默认0
+
+    Returns:
+        空间预约数据；没有预约时返回 reservation=null 和 has_reservation=false
+    """
+    cred = get_cred()
+    if uid == 0:
+        uid = _get_self_uid()
+    u = user.User(uid=uid, credential=cred)
+    try:
+        result = await u.get_reservation()
+    except ResponseCodeException as e:
+        return json.dumps({
+            "available": False,
+            "code": e.code,
+            "message": e.msg,
+            "reservation": None,
+            "has_reservation": False,
+        }, ensure_ascii=False)
+    return json.dumps({
+        "available": True,
+        "reservation": result,
+        "has_reservation": result is not None,
+    }, ensure_ascii=False)
+
+
+@mcp.tool()
+async def bili_live_room_info(uid: int = 0) -> str:
+    """
+    获取用户的直播间信息
+
+    接口 x/space/wbi/acc/info（当前有效）。返回用户的完整空间信息，
+    其中 live_room 字段是直播间信息。没开过直播间的用户 live_room 为
+    null，这是正常的。其余字段（等级、硬币、粉丝勋章等）和 bili_self_info /
+    bili_user_info 有重复。
+
+    Args:
+        uid: 用户UID，0表示自己，默认0
+
+    Returns:
+        用户的完整空间信息原样，含 live_room 字段和 has_live_room 标记
+    """
+    cred = get_cred()
+    if uid == 0:
+        uid = _get_self_uid()
+    u = user.User(uid=uid, credential=cred)
+    try:
+        result = await u.get_live_info()
+    except ResponseCodeException as e:
+        return json.dumps({
+            "available": False,
+            "code": e.code,
+            "message": e.msg,
+        }, ensure_ascii=False)
+    if not isinstance(result, dict):
+        result = {"data": result}
+    result = dict(result)
+    result["available"] = True
+    result["has_live_room"] = result.get("live_room") is not None
+    if result.get("live_room") is None:
+        result["note"] = "live_room 为 null：该用户没开过直播间"
+    return json.dumps(result, ensure_ascii=False)
 
 # ========== 启动 ==========
 
