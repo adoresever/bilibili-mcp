@@ -12,11 +12,13 @@ import json
 import base64
 import os
 import tempfile
+from datetime import datetime
 from pathlib import Path
 from mcp.server.fastmcp import FastMCP
 
 from bilibili_api import video, search, comment, Credential, dynamic, opus
 from bilibili_api import hot, rank, user, session, favorite_list
+from bilibili_api.utils.network import Api
 from bilibili_api.video_uploader import (
     VideoUploader, VideoUploaderPage, VideoMeta, Lines,
 )
@@ -1358,6 +1360,878 @@ async def bili_received_at_and_likes() -> str:
         result["likes_error"] = str(e)
     return json.dumps(result, ensure_ascii=False)
 
+
+# ========== 个人数据工具：观看历史 / 投币记录 / 关注列表 ==========
+# 实现基于 bilibili-api-python 17.4.2：
+# - 关注列表：库里现成的 user.User.get_followings
+# - 观看历史：库里现成的 user.get_self_history_new（接口 x/web-interface/history/cursor）
+# - 投币记录：库里只有余额查询，没有记录接口；直接用 Api 类
+#   调网页版接口 x/member/web/coin/log
+
+@mcp.tool()
+async def bili_watch_history(ps: int = 20, type: str = "all", view_at: int = 0, max_oid: int = 0, business: str = "") -> str:
+    """
+    获取自己的观看历史记录（新版游标接口）
+
+    Args:
+        ps: 每页条数，默认20，最大30（接口限制，超过30会报错）
+        type: 分类 all=全部 archive=稿件 live=直播 article=专栏，默认all
+        view_at: 游标时间戳，传上一页返回的 cursor.view_at 可翻到更早的记录，0表示从最新开始
+        max_oid: 游标oid，传上一页返回的 cursor.max，0表示从最新开始
+        business: 游标业务类型，传上一页返回的 cursor.business，空表示从最新开始
+
+    Returns:
+        历史记录列表，每条含标题、BV号、作者、观看时间、观看进度/总时长、是否看完，
+        以及下一页的游标（cursor）
+    """
+    cred = get_cred()
+    ps = max(1, min(int(ps), 30))
+    type_map = {
+        "all": user.HistoryType.ALL,
+        "archive": user.HistoryType.archive,
+        "live": user.HistoryType.live,
+        "article": user.HistoryType.article,
+    }
+    history_type = type_map.get(type, user.HistoryType.ALL)
+    business_map = {
+        "archive": user.HistoryBusinessType.archive,
+        "pgc": user.HistoryBusinessType.pgc,
+        "live": user.HistoryBusinessType.live,
+        "article-list": user.HistoryBusinessType.article_list,
+        "article": user.HistoryBusinessType.article,
+    }
+    business_enum = business_map.get(business) if business else None
+    result = await user.get_self_history_new(
+        credential=cred,
+        _type=history_type,
+        ps=ps,
+        view_at=view_at if view_at else None,
+        max=max_oid if max_oid else None,
+        business=business_enum,
+    )
+    items = []
+    for item in (result.get("list", []) or []):
+        hist = item.get("history") or {}
+        bvid = hist.get("bvid", "")
+        if not bvid:
+            uri = item.get("uri", "")
+            if "/video/" in uri:
+                bvid = uri.split("/video/")[1].split("?")[0].split("/")[0]
+        view_ts = item.get("view_at", 0)
+        items.append({
+            "title": item.get("title", "") or item.get("show_title", ""),
+            "bvid": bvid,
+            "author_name": item.get("author_name", ""),
+            "author_mid": item.get("author_mid", 0),
+            "view_at": view_ts,
+            "view_time": datetime.fromtimestamp(view_ts).strftime("%Y-%m-%d %H:%M:%S") if view_ts else "",
+            "progress": item.get("progress", 0),
+            "duration": item.get("duration", 0),
+            "is_finish": bool(item.get("is_finish", 0)),
+            "business": hist.get("business", ""),
+            "uri": item.get("uri", ""),
+        })
+    cursor = result.get("cursor") or {}
+    return json.dumps({
+        "count": len(items),
+        "items": items,
+        "cursor": {
+            "max": cursor.get("max", 0),
+            "view_at": cursor.get("view_at", 0),
+            "business": cursor.get("business", ""),
+        },
+    }, ensure_ascii=False)
+
+
+@mcp.tool()
+async def bili_coin_log(pn: int = 1, ps: int = 20) -> str:
+    """
+    获取自己的硬币变动记录（投币 / 登录奖励等）
+
+    Args:
+        pn: 页码，默认1（实测该接口会忽略 pn/ps，始终返回最近的全部记录）
+        ps: 每页条数，默认20（实测该接口会忽略 pn/ps，始终返回最近的全部记录）
+
+    Returns:
+        硬币变动记录列表，每条含时间、变动数量（正数为获得、负数为投出）、原因。
+        投币记录的原因里会写明投给了哪个视频。
+    """
+    cred = get_cred()
+    api = {"url": "https://api.bilibili.com/x/member/web/coin/log", "method": "GET", "verify": True}
+    result = await Api(**api, credential=cred).update_params(pn=pn, ps=ps).result
+    items = []
+    for item in (result.get("list", []) or []):
+        items.append({
+            "time": item.get("time", ""),
+            "delta": item.get("delta", 0),
+            "reason": item.get("reason", ""),
+        })
+    return json.dumps({
+        "count": result.get("count", len(items)),
+        "items": items,
+    }, ensure_ascii=False)
+
+
+@mcp.tool()
+async def bili_followings(uid: int = 0, pn: int = 1, ps: int = 50, attention: bool = False, order: str = "desc") -> str:
+    """
+    获取用户的关注列表
+
+    Args:
+        uid: 用户UID，0表示自己的关注列表，默认0
+        pn: 页码，默认1（查自己的可以翻页，不受前5页限制）
+        ps: 每页条数，默认50，最大50（接口每页最多返回50条）
+        attention: 是否按“最常访问”排序，否则按关注顺序，默认False
+        order: 排序 desc=倒序 asc=正序，默认desc
+
+    Returns:
+        关注列表，每条含UID、昵称、签名、头像、关注时间、认证信息
+    """
+    cred = get_cred()
+    if uid == 0:
+        with open(CRED_FILE) as f:
+            data = json.load(f)
+        uid = int(data.get("dedeuserid", 0))
+    ps = max(1, min(int(ps), 50))
+    pn = max(1, int(pn))
+    order_map = {"desc": user.OrderType.desc, "asc": user.OrderType.asc}
+    order_enum = order_map.get(order, user.OrderType.desc)
+    u = user.User(uid=uid, credential=cred)
+    result = await u.get_followings(pn=pn, ps=ps, attention=attention, order=order_enum)
+    items = []
+    for item in (result.get("list", []) or []):
+        ft = item.get("follow_time", 0) or item.get("mtime", 0)
+        follow_date = ""
+        if isinstance(ft, int) and ft:
+            follow_date = datetime.fromtimestamp(ft).strftime("%Y-%m-%d %H:%M:%S")
+        verify = item.get("official_verify") or {}
+        items.append({
+            "mid": item.get("mid", 0),
+            "uname": item.get("uname", ""),
+            "sign": item.get("sign", ""),
+            "face": item.get("face", ""),
+            "follow_time": ft,
+            "follow_date": follow_date,
+            "official_verify": verify.get("desc", ""),
+            "vip_type": (item.get("vip") or {}).get("vipType", 0),
+            "special": bool(item.get("special", 0)),
+        })
+    return json.dumps({
+        "uid": uid,
+        "page": pn,
+        "total": result.get("total", 0),
+        "count": len(items),
+        "items": items,
+    }, ensure_ascii=False)
+
+
+# ========== 个人数据工具（第二批）==========
+# 和第一批（观看历史、投币记录、关注列表）同一类：只读、读自己的个人数据。
+# 全部用 bilibili-api-python 的 user 模块或 Api 直接调用；不含任何写操作。
+
+def _get_self_uid() -> int:
+    """从凭证文件里取自己的 UID。"""
+    with open(CRED_FILE) as f:
+        data = json.load(f)
+    return int(data.get("dedeuserid", 0))
+
+
+@mcp.tool()
+async def bili_toview() -> str:
+    """
+    获取自己的“稍后再看”列表
+
+    Returns:
+        稍后再看的视频列表，每条含 aid、标题、UP主、时长、发布时间、播放量
+    """
+    cred = get_cred()
+    api = {"url": "https://api.bilibili.com/x/v2/history/toview", "method": "GET", "verify": True}
+    result = await Api(**api, credential=cred).result
+    items = []
+    for item in (result.get("list", []) or []):
+        owner = item.get("owner") or {}
+        stat = item.get("stat") or {}
+        pub = item.get("pubdate", 0)
+        items.append({
+            "aid": item.get("aid", 0),
+            "title": item.get("title", ""),
+            "owner_name": owner.get("name", ""),
+            "owner_mid": owner.get("mid", 0),
+            "duration": item.get("duration", 0),
+            "pubdate": datetime.fromtimestamp(pub).strftime("%Y-%m-%d %H:%M:%S") if pub else "",
+            "view": stat.get("view", 0),
+            "danmaku": stat.get("danmaku", 0),
+        })
+    return json.dumps({
+        "count": result.get("count", len(items)),
+        "items": items,
+    }, ensure_ascii=False)
+
+
+@mcp.tool()
+async def bili_subscribed_bangumi(type: str = "bangumi", follow_status: str = "all", pn: int = 1, ps: int = 15) -> str:
+    """
+    获取自己的追番 / 追剧列表
+
+    Args:
+        type: bangumi=番剧 drama=电视剧/纪录片，默认bangumi
+        follow_status: all=全部 want=想看 watching=在看 watched=已看，默认all
+        pn: 页码，默认1
+        ps: 每页条数，默认15
+
+    Returns:
+        追番列表，每条含 season_id、标题、类型、总话数、是否完结、最新一话
+    """
+    cred = get_cred()
+    u = user.User(uid=_get_self_uid(), credential=cred)
+    type_map = {"bangumi": user.BangumiType.BANGUMI, "drama": user.BangumiType.DRAMA}
+    status_map = {"all": user.BangumiFollowStatus.ALL, "want": user.BangumiFollowStatus.WANT,
+                  "watching": user.BangumiFollowStatus.WATCHING, "watched": user.BangumiFollowStatus.WATCHED}
+    result = await u.get_subscribed_bangumi(
+        type_=type_map.get(type, user.BangumiType.BANGUMI),
+        follow_status=status_map.get(follow_status, user.BangumiFollowStatus.ALL),
+        pn=max(1, int(pn)), ps=max(1, min(int(ps), 50)),
+    )
+    items = []
+    for item in (result.get("list", []) or []):
+        new_ep = item.get("new_ep") or {}
+        items.append({
+            "season_id": item.get("season_id", 0),
+            "media_id": item.get("media_id", 0),
+            "title": item.get("title", ""),
+            "season_type_name": item.get("season_type_name", ""),
+            "total_count": item.get("total_count", 0),
+            "is_finish": bool(item.get("is_finish", 0)),
+            "is_started": bool(item.get("is_started", 0)),
+            "new_ep": new_ep.get("index_show", ""),
+            "badge": item.get("badge", ""),
+        })
+    return json.dumps({
+        "total": result.get("total", 0),
+        "count": len(items),
+        "items": items,
+    }, ensure_ascii=False)
+
+
+@mcp.tool()
+async def bili_followers(uid: int = 0, pn: int = 1, ps: int = 50, desc: bool = True) -> str:
+    """
+    获取用户的粉丝列表
+
+    Args:
+        uid: 用户UID，0表示自己，默认0
+        pn: 页码，默认1
+        ps: 每页条数，默认50，最大100
+        desc: 是否倒序，默认True
+
+    Returns:
+        粉丝列表，每条含UID、昵称、签名、头像、关注时间、认证信息
+    """
+    cred = get_cred()
+    if uid == 0:
+        uid = _get_self_uid()
+    u = user.User(uid=uid, credential=cred)
+    result = await u.get_followers(pn=max(1, int(pn)), ps=max(1, min(int(ps), 100)), desc=desc)
+    items = []
+    for item in (result.get("list", []) or []):
+        mt = item.get("mtime", 0)
+        verify = item.get("official_verify") or {}
+        items.append({
+            "mid": item.get("mid", 0),
+            "uname": item.get("uname", ""),
+            "sign": item.get("sign", ""),
+            "face": item.get("face", ""),
+            "mtime": mt,
+            "follow_date": datetime.fromtimestamp(mt).strftime("%Y-%m-%d %H:%M:%S") if isinstance(mt, int) and mt else "",
+            "official_verify": verify.get("desc", ""),
+            "vip_type": (item.get("vip") or {}).get("vipType", 0),
+        })
+    return json.dumps({
+        "uid": uid,
+        "page": pn,
+        "total": result.get("total", 0),
+        "count": len(items),
+        "items": items,
+    }, ensure_ascii=False)
+
+
+@mcp.tool()
+async def bili_self_info() -> str:
+    """
+    获取自己的账号信息（昵称、等级、硬币余额、关注/粉丝数、会员等）
+
+    Returns:
+        自己的资料：UID、昵称、性别、签名、等级、硬币、关注数、粉丝数、会员状态等
+    """
+    cred = get_cred()
+    result = await user.get_self_info(credential=cred)
+    vip = result.get("vip") or {}
+    official = result.get("official") or {}
+    jt = result.get("jointime", 0)
+    return json.dumps({
+        "mid": result.get("mid", 0),
+        "name": result.get("name", ""),
+        "sex": result.get("sex", ""),
+        "sign": result.get("sign", ""),
+        "level": result.get("level", 0),
+        "coins": result.get("coins", 0),
+        "follower": result.get("follower", 0),
+        "following": result.get("following", 0),
+        "face": result.get("face", ""),
+        "jointime": datetime.fromtimestamp(jt).strftime("%Y-%m-%d") if isinstance(jt, int) and jt else "",
+        "birthday": result.get("birthday", ""),
+        "vip_type": vip.get("type", 0),
+        "vip_status": vip.get("status", 0),
+        "vip_due_date": vip.get("due_date", 0),
+        "official_role": official.get("role", 0),
+        "official_title": official.get("title", ""),
+        "is_senior_member": bool(result.get("is_senior_member", 0)),
+        "moral": result.get("moral", 0),
+        "rank": result.get("rank", 0),
+    }, ensure_ascii=False)
+
+
+@mcp.tool()
+async def bili_coin_balance() -> str:
+    """
+    获取自己的硬币余额
+
+    Returns:
+        硬币数量（整数）
+    """
+    cred = get_cred()
+    coins = await user.get_self_coins(credential=cred)
+    return json.dumps({"coins": coins}, ensure_ascii=False)
+
+
+@mcp.tool()
+async def bili_special_followings(pn: int = 1, ps: int = 50) -> str:
+    """
+    获取自己的特别关注列表
+
+    Args:
+        pn: 页码，默认1
+        ps: 每页条数，默认50
+
+    Returns:
+        特别关注列表，每条含UID、昵称、签名、头像
+    """
+    cred = get_cred()
+    result = await user.get_self_special_followings(credential=cred, pn=max(1, int(pn)), ps=max(1, min(int(ps), 50)))
+    raw = result if isinstance(result, list) else (result.get("list", []) or [])
+    items = []
+    for item in raw:
+        items.append({
+            "mid": item.get("mid", 0),
+            "uname": item.get("uname", ""),
+            "sign": item.get("sign", ""),
+            "face": item.get("face", ""),
+        })
+    return json.dumps({
+        "count": len(items),
+        "items": items,
+    }, ensure_ascii=False)
+
+
+@mcp.tool()
+async def bili_whisper_followings(pn: int = 1, ps: int = 50) -> str:
+    """
+    获取自己的悄悄关注列表
+
+    Args:
+        pn: 页码，默认1
+        ps: 每页条数，默认50
+
+    Returns:
+        悄悄关注列表，每条含UID、昵称、签名、头像
+    """
+    cred = get_cred()
+    result = await user.get_self_whisper_followings(credential=cred, pn=max(1, int(pn)), ps=max(1, min(int(ps), 50)))
+    raw = result if isinstance(result, list) else (result.get("list", []) or [])
+    items = []
+    for item in raw:
+        items.append({
+            "mid": item.get("mid", 0),
+            "uname": item.get("uname", ""),
+            "sign": item.get("sign", ""),
+            "face": item.get("face", ""),
+        })
+    return json.dumps({
+        "count": len(items),
+        "items": items,
+    }, ensure_ascii=False)
+
+
+@mcp.tool()
+async def bili_my_dynamics(offset: str = "") -> str:
+    """
+    获取自己的动态列表
+
+    Args:
+        offset: 翻页偏移量，传上一页返回的 offset 可取更早的动态，空表示从最新开始
+
+    Returns:
+        动态列表，每条含动态ID、类型、发布时间、文字内容、关联视频（标题/BV号）
+    """
+    cred = get_cred()
+    u = user.User(uid=_get_self_uid(), credential=cred)
+    result = await u.get_dynamics_new(offset=offset)
+    items = []
+    for item in (result.get("items", []) or []):
+        modules = item.get("modules") or {}
+        author = modules.get("module_author") or {}
+        dyn = modules.get("module_dynamic") or {}
+        desc = dyn.get("desc") or {}
+        major = dyn.get("major") or {}
+        archive = major.get("archive") or {}
+        pub_ts = author.get("pub_ts", 0)
+        items.append({
+            "id": item.get("id_str", ""),
+            "type": item.get("type", ""),
+            "pub_time": datetime.fromtimestamp(pub_ts).strftime("%Y-%m-%d %H:%M:%S") if isinstance(pub_ts, int) and pub_ts else author.get("pub_time", ""),
+            "text": desc.get("text", ""),
+            "video_title": archive.get("title", ""),
+            "bvid": archive.get("bvid", ""),
+        })
+    return json.dumps({
+        "count": len(items),
+        "has_more": bool(result.get("has_more", False)),
+        "offset": result.get("offset", ""),
+        "items": items,
+    }, ensure_ascii=False)
+
+
+@mcp.tool()
+async def bili_user_medals(uid: int = 0) -> str:
+    """
+    获取用户的粉丝勋章列表（能看出支持了哪些 UP 主）
+
+    Args:
+        uid: 用户UID，0表示自己，默认0
+
+    Returns:
+        粉丝勋章列表，每条含勋章名、等级、所属UP主、是否佩戴、亲密度
+    """
+    cred = get_cred()
+    if uid == 0:
+        uid = _get_self_uid()
+    u = user.User(uid=uid, credential=cred)
+    result = await u.get_user_medal()
+    items = []
+    for item in (result.get("list", []) or []):
+        mi = item.get("medal_info") or {}
+        items.append({
+            "medal_name": mi.get("medal_name", ""),
+            "level": mi.get("level", 0),
+            "target_name": item.get("target_name", ""),
+            "target_id": mi.get("target_id", 0),
+            "wearing": bool(mi.get("wearing_status", 0)),
+            "intimacy": mi.get("intimacy", 0),
+            "next_intimacy": mi.get("next_intimacy", 0),
+        })
+    return json.dumps({
+        "uid": uid,
+        "count": result.get("count", len(items)),
+        "items": items,
+    }, ensure_ascii=False)
+
+
+@mcp.tool()
+async def bili_black_list(pn: int = 1, ps: int = 20) -> str:
+    """
+    获取自己的黑名单列表
+
+    Args:
+        pn: 页码，默认1
+        ps: 每页条数，默认20
+
+    Returns:
+        黑名单列表，每条含UID、昵称、签名、拉黑时间
+    """
+    cred = get_cred()
+    api = {"url": "https://api.bilibili.com/x/relation/blacks", "method": "GET", "verify": True}
+    result = await Api(**api, credential=cred).update_params(pn=max(1, int(pn)), ps=max(1, min(int(ps), 50))).result
+    items = []
+    for item in (result.get("list", []) or []):
+        mt = item.get("mtime", 0)
+        items.append({
+            "mid": item.get("mid", 0),
+            "uname": item.get("uname", ""),
+            "sign": item.get("sign", ""),
+            "face": item.get("face", ""),
+            "mtime": mt,
+            "date": datetime.fromtimestamp(mt).strftime("%Y-%m-%d %H:%M:%S") if isinstance(mt, int) and mt else "",
+        })
+    return json.dumps({
+        "total": result.get("total", 0),
+        "count": len(items),
+        "items": items,
+    }, ensure_ascii=False)
+
+
+@mcp.tool()
+async def bili_fav_tags(pn: int = 1, ps: int = 20) -> str:
+    """
+    获取自己的收藏夹标签列表
+
+    Args:
+        pn: 页码，默认1
+        ps: 每页条数，默认20
+
+    Returns:
+        收藏夹标签列表，每条含标签名、收藏数
+    """
+    cred = get_cred()
+    u = user.User(uid=_get_self_uid(), credential=cred)
+    result = await u.get_user_fav_tag(pn=max(1, int(pn)), ps=max(1, min(int(ps), 50)))
+    items = []
+    for tag in (result.get("tags", []) or []):
+        items.append({
+            "name": tag.get("name", ""),
+            "count": tag.get("count", 0),
+            "tip": tag.get("tip", ""),
+        })
+    return json.dumps({
+        "total": result.get("total", 0),
+        "count": len(items),
+        "items": items,
+    }, ensure_ascii=False)
+
+
+@mcp.tool()
+async def bili_channel_list(pn: int = 1, ps: int = 20) -> str:
+    """
+    获取自己的合集 / 视频列表（自建的合集与系列）
+
+    Args:
+        pn: 页码，默认1
+        ps: 每页条数，默认20
+
+    Returns:
+        合集列表（seasons）和系列列表（series），每条含名称、视频数、创建时间
+    """
+    cred = get_cred()
+    u = user.User(uid=_get_self_uid(), credential=cred)
+    result = await u.get_channel_list(pn=max(1, int(pn)), ps=max(1, min(int(ps), 20)))
+    il = result.get("items_lists") or {}
+    page = il.get("page") or {}
+    seasons = []
+    for s in (il.get("seasons_list", []) or []):
+        seasons.append({
+            "season_id": s.get("season_id", 0),
+            "name": s.get("name", ""),
+            "total": s.get("total", 0),
+            "cover": s.get("cover", ""),
+        })
+    series = []
+    for s in (il.get("series_list", []) or []):
+        series.append({
+            "series_id": s.get("series_id", 0),
+            "name": s.get("name", ""),
+            "total": s.get("total", 0),
+            "cover": s.get("cover", ""),
+        })
+    return json.dumps({
+        "total": page.get("total", 0),
+        "seasons": seasons,
+        "series": series,
+    }, ensure_ascii=False)
+
+
+@mcp.tool()
+async def bili_my_articles(pn: int = 1, ps: int = 30, order: str = "pubdate") -> str:
+    """
+    获取自己投稿的专栏文章列表
+
+    Args:
+        pn: 页码，默认1
+        ps: 每页条数，默认30
+        order: pubdate=最新 favorite=最多收藏 view=最多阅读，默认pubdate
+
+    Returns:
+        专栏文章列表，每条含文章ID、标题、发布时间、阅读量
+    """
+    cred = get_cred()
+    u = user.User(uid=_get_self_uid(), credential=cred)
+    order_map = {"pubdate": user.ArticleOrder.PUBDATE, "favorite": user.ArticleOrder.FAVORITE, "view": user.ArticleOrder.VIEW}
+    result = await u.get_articles(pn=max(1, int(pn)), order=order_map.get(order, user.ArticleOrder.PUBDATE), ps=max(1, min(int(ps), 30)))
+    raw = result.get("articles") or result.get("list") or []
+    items = []
+    for item in raw:
+        ct = item.get("ctime", 0)
+        items.append({
+            "id": item.get("id", 0),
+            "title": item.get("title", ""),
+            "ctime": datetime.fromtimestamp(ct).strftime("%Y-%m-%d %H:%M:%S") if isinstance(ct, int) and ct else "",
+            "view": (item.get("stats") or {}).get("view", 0),
+        })
+    return json.dumps({
+        "count": len(items),
+        "items": items,
+    }, ensure_ascii=False)
+
+
+@mcp.tool()
+async def bili_my_article_lists(order: str = "latest") -> str:
+    """
+    获取自己创建的专栏文集列表
+
+    Args:
+        order: latest=最新 view=最多阅读，默认latest
+
+    Returns:
+        文集列表，每条含文集ID、名称、文章数、创建时间
+    """
+    cred = get_cred()
+    u = user.User(uid=_get_self_uid(), credential=cred)
+    order_map = {"latest": user.ArticleListOrder.LATEST, "view": user.ArticleListOrder.VIEW}
+    result = await u.get_article_list(order=order_map.get(order, user.ArticleListOrder.LATEST))
+    items = []
+    for item in (result.get("lists", []) or []):
+        ct = item.get("ctime", 0)
+        items.append({
+            "id": item.get("id", 0),
+            "name": item.get("name", ""),
+            "articles_count": item.get("articles_count", 0),
+            "ctime": datetime.fromtimestamp(ct).strftime("%Y-%m-%d %H:%M:%S") if isinstance(ct, int) and ct else "",
+        })
+    return json.dumps({
+        "total": result.get("total", 0),
+        "count": len(items),
+        "items": items,
+    }, ensure_ascii=False)
+
+
+@mcp.tool()
+async def bili_my_opus(type: str = "all", offset: str = "") -> str:
+    """
+    获取自己发布的图文列表
+
+    Args:
+        type: all=全部 article=专栏图文 dynamic=动态图文，默认all
+        offset: 翻页偏移量，传上一页返回的 offset 可取更早的图文，空表示从最新开始
+
+    Returns:
+        图文列表，每条含图文ID、标题、发布时间
+    """
+    cred = get_cred()
+    u = user.User(uid=_get_self_uid(), credential=cred)
+    type_map = {"all": user.OpusType.ALL, "article": user.OpusType.ARTICLE, "dynamic": user.OpusType.DYNAMIC}
+    result = await u.get_opus(type_=type_map.get(type, user.OpusType.ALL), offset=offset)
+    items = []
+    for item in (result.get("items", []) or []):
+        items.append({
+            "id": item.get("id_str", ""),
+            "title": (item.get("title") or ""),
+            "pub_time": (item.get("modules") or {}).get("module_author", {}).get("pub_time", ""),
+        })
+    return json.dumps({
+        "count": len(items),
+        "has_more": bool(result.get("has_more", False)),
+        "offset": result.get("offset", ""),
+        "items": items,
+    }, ensure_ascii=False)
+
+
+@mcp.tool()
+async def bili_my_audios(pn: int = 1, ps: int = 30, order: str = "pubdate") -> str:
+    """
+    获取自己投稿的音频列表
+
+    Args:
+        pn: 页码，默认1
+        ps: 每页条数，默认30
+        order: pubdate=最新 view=最多播放 favorite=最多收藏，默认pubdate
+
+    Returns:
+        音频列表，每条含音频ID、标题、发布时间、播放量
+    """
+    cred = get_cred()
+    u = user.User(uid=_get_self_uid(), credential=cred)
+    order_map = {"pubdate": user.AudioOrder.PUBDATE, "view": user.AudioOrder.VIEW, "favorite": user.AudioOrder.FAVORITE}
+    result = await u.get_audios(order=order_map.get(order, user.AudioOrder.PUBDATE), pn=max(1, int(pn)), ps=max(1, min(int(ps), 30)))
+    items = []
+    for item in (result.get("data", []) or []):
+        ct = item.get("ctime", 0)
+        items.append({
+            "id": item.get("id", 0),
+            "title": item.get("title", ""),
+            "ctime": datetime.fromtimestamp(ct).strftime("%Y-%m-%d %H:%M:%S") if isinstance(ct, int) and ct else "",
+            "play": item.get("play", 0),
+        })
+    return json.dumps({
+        "total": result.get("totalSize", 0),
+        "count": len(items),
+        "items": items,
+    }, ensure_ascii=False)
+
+
+@mcp.tool()
+async def bili_my_album(biz: str = "all", pn: int = 1, ps: int = 30) -> str:
+    """
+    获取自己投稿的相簿列表
+
+    Args:
+        biz: all=全部 draw=绘画 photo=摄影 daily=日常，默认all
+        pn: 页码，默认1
+        ps: 每页条数，默认30
+
+    Returns:
+        相簿列表，每条含相簿ID、标题、发布时间
+    """
+    cred = get_cred()
+    u = user.User(uid=_get_self_uid(), credential=cred)
+    biz_map = {"all": user.AlbumType.ALL, "draw": user.AlbumType.DRAW, "photo": user.AlbumType.PHOTO, "daily": user.AlbumType.DAILY}
+    result = await u.get_album(biz=biz_map.get(biz, user.AlbumType.ALL), page_num=max(1, int(pn)), page_size=max(1, min(int(ps), 30)))
+    items = []
+    for item in (result.get("items", []) or []):
+        ct = item.get("ctime", 0)
+        items.append({
+            "id": item.get("id", 0),
+            "title": item.get("title", ""),
+            "ctime": datetime.fromtimestamp(ct).strftime("%Y-%m-%d %H:%M:%S") if isinstance(ct, int) and ct else "",
+        })
+    return json.dumps({
+        "count": len(items),
+        "items": items,
+    }, ensure_ascii=False)
+
+
+@mcp.tool()
+async def bili_relation_info(uid: int = 0) -> str:
+    """
+    获取用户的关注 / 粉丝 / 黑名单 / 悄悄关注数量
+
+    Args:
+        uid: 用户UID，0表示自己，默认0
+
+    Returns:
+        关注数、粉丝数、黑名单数、悄悄关注数
+    """
+    cred = get_cred()
+    if uid == 0:
+        uid = _get_self_uid()
+    u = user.User(uid=uid, credential=cred)
+    result = await u.get_relation_info()
+    return json.dumps({
+        "mid": result.get("mid", uid),
+        "following": result.get("following", 0),
+        "follower": result.get("follower", 0),
+        "black": result.get("black", 0),
+        "whisper": result.get("whisper", 0),
+    }, ensure_ascii=False)
+
+
+@mcp.tool()
+async def bili_up_stat(uid: int = 0) -> str:
+    """
+    获取用户的 UP 主数据（稿件播放量、专栏阅读量、获赞数）
+
+    Args:
+        uid: 用户UID，0表示自己，默认0
+
+    Returns:
+        稿件播放量、专栏阅读量、获赞数
+    """
+    cred = get_cred()
+    if uid == 0:
+        uid = _get_self_uid()
+    u = user.User(uid=uid, credential=cred)
+    result = await u.get_up_stat()
+    archive = result.get("archive") or {}
+    article = result.get("article") or {}
+    return json.dumps({
+        "video_view": archive.get("view", 0),
+        "article_view": article.get("view", 0),
+        "likes": result.get("likes", 0),
+    }, ensure_ascii=False)
+
+
+@mcp.tool()
+async def bili_overview_stat(uid: int = 0) -> str:
+    """
+    获取用户的数据总览（视频、番剧、影视、收藏夹、专栏等各项数量）
+
+    Args:
+        uid: 用户UID，0表示自己，默认0
+
+    Returns:
+        各项内容的数量总览
+    """
+    cred = get_cred()
+    if uid == 0:
+        uid = _get_self_uid()
+    u = user.User(uid=uid, credential=cred)
+    result = await u.get_overview_stat()
+    fav = result.get("favourite") or {}
+    channel = result.get("channel") or {}
+    return json.dumps({
+        "video": result.get("video", 0),
+        "bangumi": result.get("bangumi", 0),
+        "cinema": result.get("cinema", 0),
+        "article": result.get("article", 0),
+        "opus": result.get("opus", 0),
+        "audio": result.get("audio", 0),
+        "album": result.get("album", 0),
+        "playlist": result.get("playlist", 0),
+        "tag": result.get("tag", 0),
+        "pugv": result.get("pugv", 0),
+        "season_num": result.get("season_num", 0),
+        "favourite_master": fav.get("master", 0),
+        "favourite_guest": fav.get("guest", 0),
+        "channel_master": channel.get("master", 0),
+        "channel_guest": channel.get("guest", 0),
+    }, ensure_ascii=False)
+
+
+@mcp.tool()
+async def bili_space_notice(uid: int = 0) -> str:
+    """
+    获取用户的空间公告
+
+    Args:
+        uid: 用户UID，0表示自己，默认0
+
+    Returns:
+        空间公告文本（没有公告时为空字符串）
+    """
+    cred = get_cred()
+    if uid == 0:
+        uid = _get_self_uid()
+    u = user.User(uid=uid, credential=cred)
+    result = await u.get_space_notice()
+    return json.dumps({"notice": result if isinstance(result, str) else ""}, ensure_ascii=False)
+
+
+@mcp.tool()
+async def bili_my_courses(uid: int = 0) -> str:
+    """
+    获取自己的课程列表（B站课堂已购 / 拥有的课程）
+
+    Args:
+        uid: 用户UID，0表示自己，默认0
+
+    Returns:
+        课程列表，每条含课程ID、标题、封面
+    """
+    cred = get_cred()
+    if uid == 0:
+        uid = _get_self_uid()
+    u = user.User(uid=uid, credential=cred)
+    result = await u.get_cheese()
+    items = []
+    for item in (result.get("items", []) or []):
+        items.append({
+            "id": item.get("id", 0),
+            "title": item.get("title", ""),
+            "cover": item.get("cover", ""),
+        })
+    page = result.get("page") or {}
+    return json.dumps({
+        "total": page.get("total", 0),
+        "count": len(items),
+        "items": items,
+    }, ensure_ascii=False)
 
 # ========== 启动 ==========
 
