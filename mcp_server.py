@@ -2233,6 +2233,56 @@ async def bili_my_courses(uid: int = 0) -> str:
         "items": items,
     }, ensure_ascii=False)
 
+@mcp.tool()
+async def bili_liked_videos(uid: int = 0) -> str:
+    """
+    获取用户的点赞视频列表
+
+    注意：旧接口 x/space/like/video/list 已被 B 站下掉（404），现用接口为
+    x/space/like/video（2026-12-05 实测可用）。该接口只返回最近 20 条点赞视频，
+    单页、无分页参数、无总数。
+
+    Args:
+        uid: 用户UID，0表示自己，默认0
+
+    Returns:
+        点赞视频列表（最近 20 条），每条含标题、BV号、作者、分区、发布时间、
+        时长、播放量、点赞数
+    """
+    cred = get_cred()
+    if uid == 0:
+        uid = _get_self_uid()
+    api = {"url": "https://api.bilibili.com/x/space/like/video", "method": "GET", "verify": True}
+    result = await Api(**api, credential=cred).update_params(vmid=uid).result
+    if isinstance(result, dict):
+        raw_list = result.get("list", []) or []
+    elif isinstance(result, list):
+        raw_list = result
+    else:
+        raw_list = []
+    items = []
+    for item in raw_list:
+        owner = item.get("owner") or {}
+        stat = item.get("stat") or {}
+        items.append({
+            "title": item.get("title", ""),
+            "bvid": item.get("bvid", ""),
+            "aid": item.get("aid", 0),
+            "author_name": owner.get("name", ""),
+            "author_mid": owner.get("mid", 0),
+            "tname": item.get("tname", ""),
+            "pubdate": item.get("pubdate", 0),
+            "view": stat.get("view", 0),
+            "like": stat.get("like", 0),
+            "duration": item.get("duration", 0),
+            "desc": item.get("desc", ""),
+        })
+    return json.dumps({
+        "count": len(items),
+        "items": items,
+    }, ensure_ascii=False)
+
+
 # ========== 启动 ==========
 
 if __name__ == "__main__":
